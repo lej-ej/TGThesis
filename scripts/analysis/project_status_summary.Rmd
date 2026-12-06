@@ -10,12 +10,18 @@ output:
       collapsed: true
     toc_depth: 2
     df_print: kable
+    code_folding: hide
     self_contained: true
 params:
   ambig_share: 0.25
   base_year: 2024
   n_perm: 1000
 ---
+
+<style>
+.chg { background: #fff3b0; }
+div.chg { padding: 2px 10px; border-left: 3px solid #d4a800; margin-bottom: 10px; }
+</style>
 
 ```{r setup, include=FALSE}
 knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE, dev = "ragg_png",
@@ -34,9 +40,16 @@ tab <- function(x, ...) {
 }
 fmtp <- function(p) ifelse(p < 0.001, "<0.001", sprintf("%.3f", p))
 pct  <- function(b) sprintf("%.0f%%", 100 * (exp(b) - 1))
+# full coefficient table from a coeftest object
+coef_tab <- function(ct, rows, labels = rows, odds = FALSE) {
+  out <- data.table(term = labels, estimate = round(ct[rows, 1], 3), SE = round(ct[rows, 2], 3), p = fmtp(ct[rows, 4]))
+  if (odds) out[, `odds ratio` := round(exp(ct[rows, 1]), 2)]
+  out
+}
 set.seed(2026)
+```
 
-# ---------------- data ----------------
+```{r data, include=FALSE}
 tx <- fread(file.path(P, "transactions.csv"),
             select = c("contract_transaction_unique_key", "contract_award_unique_key", "fy",
                        "awarding_agency_name", "awarding_sub_agency_name", "recipient_name",
@@ -65,14 +78,16 @@ val  <- readLines(file.path(P, "validation/validation_report.txt"))
 grab <- function(pat) { i <- grep("=== holdout", val); l <- val[i:length(val)]; sub(".*:\\s*", "", grep(pat, l, value = TRUE)[1]) }
 n_pd <- uniqueN(pd$contract_award_unique_key)
 
-# ---------------- tests ----------------
+# national yearly series used by methods 1, 2 and 7
 ser <- merge(pur[, .(fy, purchase = real)],
              dcast(nat[category %in% c("legal_news_research", "corporate_trade_data")], fy ~ category,
                    value.var = "real", fun.aggregate = sum), by = "fy")
 ser <- merge(merge(ser, amb, by = "fy"), den, by = "fy")
 ser[, `:=`(amb_adj = purchase + params$ambig_share * amb, share = purchase / info,
            t = fy - 2008, post = as.integer(fy >= 2020), tpost = pmax(fy - 2020, 0))]
+```
 
+```{r m1, include=FALSE}
 # Method 1: interrupted time series
 its <- function(y, lab, d = ser) {
   m <- lm(log(y) ~ t + post + tpost, data = d); ct <- coeftest(m, vcov = NeweyWest(m, lag = 2, prewhite = FALSE))
@@ -84,22 +99,29 @@ t1 <- rbind(its(ser$purchase, "Purchases"), its(ser$amb_adj, "Purchases + ambigu
             its(ser[fy < 2026]$purchase, "Purchases, excluding FY2026", ser[fy < 2026]))
 pre_fit <- lm(log(purchase) ~ t, data = ser[fy < 2020])
 ser[, fit_pre := exp(predict(pre_fit, newdata = ser))]
+# Carpenter v. United States (June 2018): new location-data contracts per year
 loc <- pd[s_location == 1, .(first = min(fy)), by = contract_award_unique_key][, .N, by = .(fy = first)]
 loc <- CJ(fy = 2008:2026)[loc, on = "fy", N := i.N][is.na(N), N := 0][, `:=`(t = fy - 2008, post = as.integer(fy >= 2019))]
 m8 <- glm(N ~ t + post, family = quasipoisson, data = loc); c8 <- coeftest(m8)
+```
 
-# Method 2: difference-in-differences across categories
+```{r m2, include=FALSE}
+# Method 2: comparison with other information purchasing (descriptive)
 lg <- melt(ser[, .(fy, purchase, legal_news_research, corporate_trade_data)], id.vars = "fy", variable.name = "series")
 lg[, y := asinh(value / 1e3)][, treat_post := as.integer(series == "purchase" & fy >= 2020)]
 did_cat <- function(comp) {
   l <- lg[series %in% c("purchase", comp)][, series := droplevels(series)]
   mm <- lm(y ~ treat_post + series + factor(fy) + series:I(fy - 2008), data = l)
-  coeftest(mm, vcov = vcovHC(mm, type = "HC1"))["treat_post", ]
+  c(coeftest(mm, vcov = vcovHC(mm, type = "HC1"))["treat_post", ], n = nrow(l))
 }
 c2  <- did_cat("legal_news_research")     # main comparison
 c2b <- did_cat("corporate_trade_data")    # erratic series (net-negative years)
 c2c <- did_cat(c("legal_news_research", "corporate_trade_data"))
+# how much each series changed in FY2020-21 relative to FY2017-19
+chg <- function(v) ser[fy %in% 2020:2021, mean(get(v))] / ser[fy %in% 2017:2019, mean(get(v))] - 1
+```
 
+```{r m3, include=FALSE}
 # Method 3: agency event studies with randomization inference
 pan <- pd[, .(real = sum(real, na.rm = TRUE)), by = .(sub, fy)]
 keep_sub <- pan[real > 0, .N, by = sub][N >= 3, sub]
@@ -124,9 +146,10 @@ es <- function(treated, controls, event, pre = 5, post = 4, label) {
   perm <- replicate(params$n_perm, did_fast(d, sample(pool, length(treated))))
   p_ri <- mean(abs(perm) >= abs(obs))
   list(row = data.table(event = label, treated = length(treated), controls = length(controls),
+                        years = paste0(min(d$fy), "–", max(d$fy)), obs = nrow(d),
                         estimate = round(cp[1], 2), `cluster SE` = round(cp[2], 2), `randomization p` = fmtp(p_ri),
                         `pre-trend slope` = round(cpt[1], 2), `pre-trend p` = fmtp(cpt[4])),
-       est = cp[1], se = cp[2], p = p_ri,
+       est = cp[1], se = cp[2], p = p_ri, treated = treated, controls = controls,
        coefs = data.table(event = label, rel = c(-1, ks), est = c(0, ct[dn, 1]), se = c(0, ct[dn, 2])))
 }
 IMM  <- c("U.S. Immigration and Customs Enforcement", "U.S. Customs and Border Protection", "U.S. Citizenship and Immigration Services")
@@ -140,7 +163,9 @@ COVID <- c("Small Business Administration", "Centers for Medicare and Medicaid S
 e1 <- es(IMM, LAWE, 2017, label = "Immigration agencies, FY2017")
 e2 <- es(IMM, LAWE, 2025, label = "Immigration agencies, FY2025")
 e3 <- es(COVID, setdiff(keep_sub, c(COVID, IMM)), 2020, label = "Emergency-payment agencies, FY2020")
+```
 
+```{r m4, include=FALSE}
 # Method 4: persistence regressions
 persist <- function(pre, cr, post, lab) {
   w4 <- pd[fy %between% c(min(pre), max(post)), .(real = sum(real, na.rm = TRUE)), by = .(sub, fy)]
@@ -148,12 +173,15 @@ persist <- function(pre, cr, post, lab) {
   w4[, period := fcase(fy %in% pre, "pre", fy %in% cr, "crisis", fy %in% post, "post")]
   x <- dcast(w4[, .(m = pmax(mean(real), 0)), by = .(sub, period)], sub ~ period, value.var = "m")[pre > 1e5]
   f <- lm(log(post + 1e4) ~ log(crisis + 1e4) + log(pre + 1e4), x); c4 <- coeftest(f, vcov = vcovHC(f, "HC1"))
-  data.table(windows = lab, `carry-forward` = round(c4[2, 1], 2), SE = round(c4[2, 2], 2), p = fmtp(c4[2, 4]), n = nrow(x))
+  data.table(windows = lab, `carry-forward` = round(c4[2, 1], 2), SE = round(c4[2, 2], 2), p = fmtp(c4[2, 4]),
+             `pre-level coef.` = round(c4[3, 1], 2), `pre SE` = round(c4[3, 2], 2), n = nrow(x))
 }
 t4 <- rbind(persist(2009:2011, 2012:2013, 2014:2016, "Comparison: 2009–11 / 2012–13 / 2014–16"),
             persist(2012:2014, 2015:2016, 2017:2019, "Comparison: 2012–14 / 2015–16 / 2017–19"),
             persist(2017:2019, 2020:2021, 2022:2024, "COVID: 2017–19 / 2020–21 / 2022–24"))
+```
 
+```{r m5, include=FALSE}
 # Method 5: tie survival logit
 ed <- fread(file.path(P, "edges_firm_agency_fy.csv"))[obligations > 0]
 ed[, tie := paste(firm, awarding_sub_agency_name)][, cohort := min(fy), by = tie]
@@ -163,24 +191,39 @@ first[, active2 := as.integer(paste(tie, cohort + 2) %in% paste(act$tie, act$fy)
 first <- first[cohort %between% c(2010, 2023)][, `:=`(covid = as.integer(cohort %in% 2020:2021), after = as.integer(cohort %in% 2022:2023))]
 m5 <- glm(active2 ~ covid + after + log(first_obl), family = binomial, data = first)
 c5 <- coeftest(m5, vcov = vcovCL(m5, cluster = ~firm))
+```
 
+```{r m6, include=FALSE}
 # Method 6: linear probability model, sole source
 aw <- fread(file.path(P, "awards.csv"), select = c("contract_award_unique_key", "sub_agency", "first_fy", "sole_source", "channel"))
 aw <- aw[channel %in% c("purchase", "locating") & !is.na(sole_source)]
 aw[, crisis := as.integer(first_fy %in% c(2017, 2020, 2021, 2025))][, post2020 := as.integer(first_fy >= 2020)]
 m6 <- lm(sole_source ~ crisis + post2020 + factor(sub_agency), aw); c6 <- coeftest(m6, vcov = vcovCL(m6, cluster = ~sub_agency))
+```
 
+```{r m7, include=FALSE}
 # Method 7: correlation with compelled requests
 gp <- fread(file.path(ROOT, "data/processed/panel.csv"))[country == "United States"]
 gy <- gp[, .(requests = sum(requests, na.rm = TRUE), halves = .N), by = .(year = as.integer(substr(period, 1, 4)))][halves == 2]
 c7d <- merge(gy, pur[, .(year = fy, purchase = real)], by = "year")[order(year)]
 c7d[, `:=`(dr = c(NA, diff(log(requests))), dp = c(NA, diff(log(purchase))))]
 c7 <- cor.test(c7d$dr, c7d$dp)
+```
 
+```{r, include=FALSE}
 t1p <- t1[outcome == "Purchases"]
 ```
 
 This report and the code behind it were prepared with help from Claude, Anthropic's AI model. The Data and provenance section describes exactly what Claude did and what I checked.
+
+::: {.chg}
+Changes in this version (December 2026), made after Prof. Fowler's comments. Changed text is highlighted in yellow throughout.
+
+- Each preliminary test now has a specification: the equation, unit and sample, outcome, treatment and comparison groups, how standard errors and p-values are computed, and the key assumption.
+- Each test now shows its full coefficient table, and a Code button that opens the exact R code behind it. The event studies also have a year-by-year table.
+- The comparison between personal data and legal and news research is now described as descriptive, not causal. The pandemic plausibly affected spending on legal and news research too, so that category is not a clean control. The finding at the top that relied on it has been rewritten.
+- The COVID agency event study notes the same concern: every agency was affected by the pandemic to some degree.
+:::
 
 # Summary of findings
 
@@ -188,7 +231,7 @@ This report and the code behind it were prepared with help from Claude, Anthropi
 - Data: `r comma(nrow(tx))` federal contract transactions (`r comma(uniqueN(tx$contract_award_unique_key))` contracts) from USAspending.gov, FY2008–2026. Of these, `r comma(n_pd)` contracts are purchases of personal data from private firms, together worth `r dollar(round(sum(pd$real, na.rm = TRUE) / 1e9, 2))` billion in `r params$base_year` dollars.
 - National personal-data purchases rose about `r pct(t1p[["level shift 2020"]])` in FY2020 and stayed at the higher level. Immigration agencies' purchases rose after the 2025 enforcement surge (randomization p = `r fmtp(e2$p)`).
     - Confirm the 2025 effect with FY2027 data.
-- The 2020 rise cannot yet be separated from a general rise in information purchasing such as legal and news research (difference `r round(c2[1], 2)`, p = `r fmtp(c2[4])`).
+- [Other information purchasing also changed around 2020 (legal and news research `r sprintf("%+.0f%%", 100 * chg("legal_news_research"))` in FY2020–21 compared with FY2017–19, against `r sprintf("%+.0f%%", 100 * chg("purchase"))` for personal data). Because the pandemic plausibly affected those purchases too, the national series alone cannot identify a crisis effect on personal data.]{.chg}
     - Add FY2002–07 data for the post-9/11 period and more comparison years.
 - Most other tests are inconclusive rather than negative, because samples are small and estimates imprecise. For example, the COVID agency estimate is `r sprintf("%+.2f", e3$est)` with a standard error of `r round(e3$se, 2)`.
     - Replace hand-picked crisis groups with continuous exposure measures, such as COVID emergency-fund spending by agency.
@@ -281,16 +324,36 @@ ggplot(natc[channel %in% c("purchase", "locating")], aes(fy, real, fill = channe
 
 The tests are grouped by method. These are first-pass diagnostics with small samples (19 annual observations, or a handful of treated agencies), meant to show which designs the data can support.
 
+[Every test uses the same data preparation: obligations are converted to `r params$base_year` dollars with the CPI-U (FY2025–26 held at `r params$base_year` prices); for contracts classified only from a modification's text, only the matching modifications count; and the hand-reviewed corrections to large bundled modifications are applied. "Personal-data spending" means the purchase channel, plus the locating (skip-tracing) channel where noted. Where an outcome can be zero, I use asinh(dollars / 1,000), which behaves like a log for large values but keeps zeros.]{.chg}
+
 ## Interrupted time series
 
 - National purchases jumped about `r pct(t1p[["level shift 2020"]])` at FY2020 (p = `r t1p[["p (shift)"]]`), and annual growth slowed afterwards (p = `r t1p[["p (slope)"]]`). That fits a lasting step up rather than a temporary spike, but 19 observations cannot pin the step down statistically. Location-data contracts show no post-Carpenter (2018) shift beyond their trend (p = `r fmtp(c8["post", 4])`).
 - With a single national series, the cleanest test of "rise and persist" is whether the level breaks from its prior trend at the crisis and whether it later reverts. Newey–West standard errors allow for correlation between adjacent years.
+
+::: {.chg}
+- Specification:
+    - Equation: `log(S_t) = a + b1·t + b2·Post_t + b3·(FY − 2020)·Post_t + e_t`, where t = FY − 2008 and Post_t = 1 from FY2020. b2 is the level shift at FY2020; b3 is the change in yearly growth afterwards.
+    - Unit and sample: the nation, one observation per fiscal year, FY2008–2026 (n = `r nrow(ser)`).
+    - Outcome: real federal spending on personal-data purchases (purchase channel). Three robustness versions: adding `r 100 * params$ambig_share`% of the ambiguous-vendor spending (the share of ambiguous contracts that were personal data in the validation holdout); personal data as a share of all spending found by the information-services industry-code search (the intensity measure); and dropping FY2026, which has two unusually large skip-tracing modifications.
+    - Treatment and comparison: no comparison group. The counterfactual is the FY2008–19 trend projected forward (dashed line in the figure).
+    - Inference: Newey–West standard errors, lag 2, no prewhitening.
+    - Key assumption: without the crisis, spending would have continued on its pre-2020 trend, and nothing else changed at FY2020. That assumption is weak here, because other events and budget changes coincide with FY2020.
+    - Carpenter check: count of new location-data contracts per year, `N_t = exp(a + b1·t + b2·Post_t)` with Post_t = 1 from FY2019 (Carpenter v. United States was decided in June 2018), quasi-Poisson, n = `r nrow(loc)`.
+:::
 
 ```{r its-tab}
 tab(t1[, .(outcome, `pre-2020 growth/yr` = round(`pre-2020 growth/yr`, 3), `level shift 2020` = round(`level shift 2020`, 3),
            `p (shift)`, `slope change` = round(`slope change`, 3), `p (slope)`, n)],
     caption = "Log spending on trend + FY2020 level shift + post-2020 slope change")
 ```
+
+::: {.chg}
+```{r carp-tab}
+tab(coef_tab(c8, c("(Intercept)", "t", "post"), c("intercept", "trend (per year)", "post-Carpenter (FY2019 on)")),
+    caption = "Carpenter check: new location-data contracts per year, quasi-Poisson")
+```
+:::
 
 ```{r its-plot, fig.height = 3.6}
 ggplot(ser, aes(fy)) + geom_line(aes(y = fit_pre), linetype = 2, colour = GREY) +
@@ -299,15 +362,30 @@ ggplot(ser, aes(fy)) + geom_line(aes(y = fit_pre), linetype = 2, colour = GREY) 
   labs(title = "Purchases vs. their FY2008–19 trend (dashed)", x = NULL, y = NULL)
 ```
 
-## Difference-in-differences across categories
+::: {.chg}
+```{r its-code, ref.label = c("data", "m1"), eval = FALSE, echo = TRUE}
+```
+:::
 
-- Implications: relative to legal and news research bought by the same agencies, personal data shows no distinct post-2020 change (`r round(c2[1], 2)`, SE `r round(c2[2], 2)`, p = `r fmtp(c2[4])`). This is the main threat to a crisis-specific story. The corporate-data comparison is too erratic to be informative.
-- A national rise could reflect agencies buying more information of every kind. Comparing personal data with similar information that is not about people separates a personal-data effect from general growth.
+## [Comparison with other information purchasing (descriptive)]{.chg}
+
+- [Implications: relative to legal and news research bought by the same agencies, personal data shows no distinct post-2020 change (`r round(c2[1], 2)`, SE `r round(c2[2], 2)`, p = `r fmtp(c2[4])`). But this is not a test of the crisis. Legal and news research itself changed by `r sprintf("%+.0f%%", 100 * chg("legal_news_research"))` in FY2020–21 compared with FY2017–19, and the pandemic plausibly drove part of that (remote work, court backlogs, new emergency programs to administer). If the crisis raised both kinds of spending, this comparison removes part of the very effect I am trying to measure. The corporate-data comparison is too erratic to be informative.]{.chg}
+- [Why it is kept: it answers a narrower, descriptive question, whether personal data grew faster than other information agencies buy. That is the intensity measure from the measurement section. Identifying a crisis effect has to come from differences in exposure across agencies (next section), not across spending categories.]{.chg}
+
+::: {.chg}
+- Specification:
+    - Equation: `y_ct = b·(PersonalData_c × Post_t) + g_c + d_t + l_c·(FY − 2008) + e_ct`, where c is the spending category, Post_t = 1 from FY2020, g_c and d_t are category and year fixed effects, and l_c·(FY − 2008) is a separate linear trend for each category.
+    - Unit and sample: the nation, one observation per category per fiscal year, FY2008–2026 (n = `r c2["n"]` for two categories, `r c2c["n"]` for three).
+    - Outcome: asinh(real spending / 1,000). asinh is used because corporate-data spending is net negative in FY2023 (deobligations), and a log would silently drop that year.
+    - Treatment and comparison: personal-data purchases against legal and news research (main), corporate and trade data, and both pooled.
+    - Inference: heteroskedasticity-robust (HC1) standard errors. With one series per category, these understate the real uncertainty.
+    - Key assumption: the comparison category would have followed its own trend whether or not the crisis happened. Following Prof. Fowler's comment, this is unlikely to hold for COVID, so b is read as "faster or slower than other information purchasing", not as a crisis effect.
+:::
 
 ```{r did-tab}
 tab(data.table(comparison = c("Legal and news research (main)", "Corporate data", "Both pooled"),
                estimate = round(c(c2[1], c2b[1], c2c[1]), 2), SE = round(c(c2[2], c2b[2], c2c[2]), 2),
-               p = fmtp(c(c2[4], c2b[4], c2c[4]))),
+               p = fmtp(c(c2[4], c2b[4], c2c[4])), n = c(c2["n"], c2b["n"], c2c["n"])),
     caption = "Post-2020 difference for personal data vs. comparison category; asinh(spending), series and year fixed effects, series-specific trends")
 ```
 
@@ -320,36 +398,91 @@ ggplot(lg[, .(fy, idx = 100 * value / mean(value[fy %between% c(2017, 2019)])), 
        caption = "Corporate data is net negative in FY2023 because of deobligations; the test uses asinh to keep that year.")
 ```
 
+::: {.chg}
+```{r did-code, ref.label = "m2", eval = FALSE, echo = TRUE}
+```
+:::
+
 ## Agency-level event studies with randomization inference
 
 - No detectable effect for immigration agencies after 2017 (p = `r fmtp(e1$p)`) or for emergency-payment agencies after COVID (p = `r fmtp(e3$p)`), with flat pre-trends. Immigration agencies rose sharply after the 2025 surge (estimate `r round(e2$est, 2)`, p = `r fmtp(e2$p)`), based on two post-event years.
 - Comparing exposed agencies with similar unexposed ones, before and after, removes national trends. With only 3–8 treated agencies, randomization inference (reassigning treatment at random `r comma(params$n_perm)` times) gives more honest p-values than clustered standard errors.
+- [The concern raised about the category comparison applies here too, in a weaker form. Every agency was affected by the pandemic, so the COVID estimate measures the difference between more and less exposed agencies, not the full effect. The immigration events are cleaner, because the policy changes targeted specific agencies.]{.chg}
+
+::: {.chg}
+- Specification:
+    - Equation (pooled): `y_at = b·(Treated_a × Post_t) + g_a + d_t + e_at`, with sub-agency fixed effects g_a and year fixed effects d_t. Event-study version: `y_at = Σ_k b_k·Treated_a·1[FY − E = k] + g_a + d_t + e_at` for k = 0 … 4 years after the event year E, with all pre-event years pooled as the reference.
+    - Unit and sample: sub-agency × fiscal year, from 5 years before to 4 years after each event (capped at FY2026). Sub-agencies are included only if they bought personal data in at least 3 years (`r length(keep_sub)` sub-agencies); years with no purchases are set to zero.
+    - Outcome: asinh(real personal-data spending / 1,000), purchase and locating channels.
+    - Treatment and comparison: immigration events (FY2017 executive orders, FY2025 enforcement surge): treated are ICE, CBP and USCIS, compared with `r length(e1$controls)` other federal law-enforcement sub-agencies (`r paste(e1$controls, collapse = "; ")`). COVID (FY2020): treated are the `r length(e3$treated)` sub-agencies that ran emergency payment programs (`r paste(e3$treated, collapse = "; ")`), compared with all other included sub-agencies except immigration (`r length(e3$controls)`).
+    - Inference: standard errors clustered by sub-agency. Because there are only a few treated agencies, the main p-value is from randomization inference: treatment is reassigned at random `r comma(params$n_perm)` times among the treated and comparison agencies, and p is the share of placebo estimates at least as large (in absolute value) as the real one.
+    - Pre-trend test: using only pre-event years, the slope of `Treated_a × (FY − E)` with the same fixed effects. A slope near zero supports parallel trends.
+    - Key assumption: without the event, treated and comparison agencies would have moved in parallel, and nothing else hit the treated agencies at the same time.
+:::
 
 ```{r es-tab}
 tab(rbind(e1$row, e2$row, e3$row), caption = "Outcome: asinh(real purchase spending); sub-agency and year fixed effects")
 ```
 
-```{r es-plot, fig.height = 3.4}
+::: {.chg}
+```{r es-yr}
 cf <- rbind(e1$coefs, e2$coefs, e3$coefs)
+cfw <- dcast(cf[, .(event, rel = fifelse(rel == -1, "pre (ref.)", paste0("year ", rel)),
+                    cell = fifelse(rel == -1, "0", sprintf("%.2f (%.2f)", est, se)))], event ~ rel, value.var = "cell")
+cfw[is.na(cfw)] <- ""
+tab(cfw, caption = "Year-by-year estimates, b_k (clustered SE); year 0 is the event year")
+```
+:::
+
+```{r es-plot, fig.height = 3.4}
 ggplot(cf, aes(rel, est)) + geom_hline(yintercept = 0, colour = GREY) + geom_vline(xintercept = -0.5, linetype = 3) +
   geom_pointrange(aes(ymin = est - 1.96 * se, ymax = est + 1.96 * se), colour = BLUE, size = 0.25) +
   facet_wrap(~event) + scale_x_continuous(breaks = -1:4) +
   labs(title = "Effects by year after the event (pre-period pooled at −1)", x = "Years after event", y = NULL)
 ```
 
+::: {.chg}
+```{r es-code, ref.label = "m3", eval = FALSE, echo = TRUE}
+```
+:::
+
 ## Persistence regressions
 
 - About half of an agency's COVID-era spending level carries into FY2022–24 (`r t4[["carry-forward"]][3]`). But the two non-crisis comparison windows give `r t4[["carry-forward"]][1]` and `r t4[["carry-forward"]][2]`, so crisis persistence cannot yet be distinguished from ordinary year-to-year persistence.
 - Persistence is the second half of the research question. Regressing the later level on the crisis level while holding the pre-crisis level fixed measures how much of a crisis change sticks. Repeating it in non-crisis windows provides the benchmark.
 
+::: {.chg}
+- Specification:
+    - Equation: `log(Post_a + 10,000) = a + r·log(Crisis_a + 10,000) + f·log(Pre_a + 10,000) + e_a`, where Pre, Crisis and Post are sub-agency a's average yearly real personal-data spending in three windows. r, the carry-forward coefficient, is the share (in log terms) of the crisis-window level that is still there afterwards, holding the pre-crisis level fixed. The $10,000 offset keeps sub-agencies with a zero window.
+    - Unit and sample: one row per sub-agency, restricted to those spending more than $100,000 a year on average before the window. The sample size differs by window (column n).
+    - Windows: COVID, FY2017–19 / FY2020–21 / FY2022–24. Two benchmark windows with no crisis in the middle: FY2009–11 / FY2012–13 / FY2014–16, and FY2012–14 / FY2015–16 / FY2017–19.
+    - Inference: heteroskedasticity-robust (HC1) standard errors.
+    - Key assumption: the benchmark windows show ordinary persistence, so a crisis effect would show up as a larger r in the COVID window.
+:::
+
 ```{r persist}
 tab(t4, caption = "log(post) on log(crisis), controlling for log(pre); sub-agencies with pre-period spending")
 ```
+
+::: {.chg}
+```{r persist-code, ref.label = "m4", eval = FALSE, echo = TRUE}
+```
+:::
 
 ## Tie-survival logit
 
 - Firm–agency relationships formed during COVID are about as likely to be active two years later as earlier ones (odds ratio `r round(exp(c5["covid", 1]), 2)`, p = `r fmtp(c5["covid", 4])`). The size of the first purchase predicts survival much better.
 - Dependence on particular firms is a network question. If crises create lasting reliance, relationships formed in a crisis should outlast ordinary ones.
+
+::: {.chg}
+- Specification:
+    - Equation: `Pr(Active2_i = 1) = logit⁻¹(a + b1·COVIDcohort_i + b2·LaterCohort_i + b3·log(FirstYearSpending_i))`.
+    - Unit and sample: one row per firm–sub-agency tie (a firm selling personal data to a sub-agency), dated by the first fiscal year with positive spending. Ties first seen in FY2010–2023 (n = `r comma(nrow(first))`); FY2008–09 are dropped because ties that began before the data start would look new.
+    - Outcome: 1 if the tie has positive spending exactly two fiscal years after it began.
+    - Treatment and comparison: ties formed in FY2020–21 (COVID cohort) and FY2022–23, compared with ties formed in FY2010–19.
+    - Inference: standard errors clustered by firm, since one firm's ties with different agencies are not independent.
+    - Key assumption: apart from the crisis, ties formed in different years are comparable once first-year size is held fixed.
+:::
 
 ```{r ties}
 tab(first[, .(ties = .N, `active 2 years later` = round(mean(active2), 2)),
@@ -357,12 +490,57 @@ tab(first[, .(ties = .N, `active 2 years later` = round(mean(active2), 2)),
     caption = "Two-year survival of firm–sub-agency ties")
 ```
 
+::: {.chg}
+```{r ties-coef}
+tab(coef_tab(c5, c("(Intercept)", "covid", "after", "log(first_obl)"),
+             c("intercept", "formed FY2020–21", "formed FY2022–23", "log first-year spending"), odds = TRUE),
+    caption = "Logit coefficients, standard errors clustered by firm")
+```
+
+```{r ties-code, ref.label = "m5", eval = FALSE, echo = TRUE}
+```
+:::
+
 ## Linear probability model of procurement mode
 
 - Crisis years don't show more single source purchasing of personal data (`r sprintf("%+.1f", 100 * c6["crisis", 1])` percentage points, p = `r fmtp(c6["crisis", 4])`). The base rate is `r round(100 * mean(aw$sole_source))`%.
 - If crises push agencies to buy data quickly, they should skip competition more often. Comparing contracts within the same agency, with agency fixed effects, isolates the timing.
 
+::: {.chg}
+- Specification:
+    - Equation: `SoleSource_i = b1·Crisis_i + b2·Post2020_i + g_a + e_i`, a linear probability model with sub-agency fixed effects g_a.
+    - Unit and sample: one row per personal-data contract (purchase and locating channels) with a recorded competition field (n = `r comma(nrow(aw))`).
+    - Outcome: 1 if any action on the contract is coded "not competed" or "not available for competition" in the FPDS extent-competed field.
+    - Treatment and comparison: Crisis_i = 1 if the contract began in FY2017, 2020, 2021 or 2025. Post2020_i separates a general post-2020 shift from the crisis years themselves.
+    - Inference: standard errors clustered by sub-agency.
+    - Key assumption: within an agency, contracts started in crisis and non-crisis years are otherwise similar.
+:::
+
+::: {.chg}
+```{r lpm-coef}
+tab(coef_tab(c6, c("crisis", "post2020"), c("crisis year", "FY2020 or later")),
+    caption = sprintf("Linear probability model; %d sub-agency fixed effects not shown", uniqueN(aw$sub_agency)))
+```
+
+```{r lpm-code, ref.label = "m6", eval = FALSE, echo = TRUE}
+```
+:::
+
 ## Correlation with compelled requests
 
 - Yearly changes in purchases and in U.S. legal requests to Google are weakly negatively correlated (r = `r round(c7$estimate, 2)`, p = `r fmtp(c7$p.value)`). That is a faint hint that buying substitutes for compelled requests, not a result.
 - Legal requests require legal process and purchases do not. If agencies substitute one channel for the other, the two series should move in opposite directions.
+
+::: {.chg}
+- Specification:
+    - Test: Pearson correlation between `Δlog(GoogleRequests_t)` and `Δlog(PersonalDataPurchases_t)`, with a t-test of r = 0.
+    - Unit and sample: one row per year, `r min(c7d$year)`–`r max(c7d$year)`, keeping only years with both half-year Google reports (n = `r sum(complete.cases(c7d[, .(dr, dp)]))` year-to-year changes).
+    - Outcomes: total U.S. government requests to Google (all legal process types, all agencies, including state and local), and federal personal-data purchases (purchase channel).
+    - Inference: the usual t-test. With this few points, it can only flag a pattern to follow up.
+    - Limitations: Google reports by calendar year and USAspending by fiscal year (October–September), so the years are offset by three months. Google's counts include state and local requests, while the purchases are federal only.
+:::
+
+::: {.chg}
+```{r cor-code, ref.label = "m7", eval = FALSE, echo = TRUE}
+```
+:::
